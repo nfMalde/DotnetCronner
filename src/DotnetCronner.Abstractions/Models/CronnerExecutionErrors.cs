@@ -18,4 +18,11 @@ public static class CronnerExecutionErrors
     /// confirmed before it lapsed. The record ends as <see cref="JobExecutionStatus.Cancelled"/>.
     /// </summary>
     public const string LockLost = "Execution lock lost; the run was abandoned to prevent a concurrent execution.";
+
+    /// <summary>
+    /// Written by the worker whose run was cut short because the host was shutting down. The record ends as
+    /// <see cref="JobExecutionStatus.Cancelled"/>; the task's claim is released and its occurrence stays due, so the
+    /// next instance runs it again. Not a failure: no retry is spent.
+    /// </summary>
+    public const string Interrupted = "Interrupted: the scheduler was shutting down; the occurrence stays due and runs again.";
 }

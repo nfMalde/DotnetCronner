@@ -82,6 +82,59 @@ public class HookTests
         }
     }
 
+    public sealed class StartedSignal
+    {
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    public sealed class BlockingJob(StartedSignal signal)
+    {
+        public async Task Run(CancellationToken ct)
+        {
+            signal.Started.TrySetResult();
+            await Task.Delay(Timeout.Infinite, ct);
+        }
+    }
+
+    [Fact]
+    public async Task A_Run_Interrupted_By_Shutdown_Fires_OnCancel_Not_OnFail()
+    {
+        // Hooks that alert on failure (mail, pager) must not fire on every deploy: a run cut short because the host
+        // is stopping is cancelled, not failed.
+        var signal = new StartedSignal();
+        var failed = 0;
+        var cancelled = new TaskCompletionSource<CronnerTaskContext>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var host = new HostBuilder()
+            .ConfigureServices(services =>
+            {
+                services.AddSingleton(signal);
+                services.AddDotnetCronner(cronner =>
+                {
+                    cronner.Configure(o =>
+                    {
+                        o.ScanEntryAssembly = false;
+                        o.PollingInterval = TimeSpan.FromMilliseconds(50);
+                    });
+                    cronner
+                        .OnFail(_ => { Interlocked.Increment(ref failed); return Task.CompletedTask; })
+                        .OnCancel(ctx => { cancelled.TrySetResult(ctx); return Task.CompletedTask; })
+                        .Sched<BlockingJob>(x => x.Run(x.HasParam<CancellationToken>()), o => o.WithId("block"));
+                });
+            })
+            .Build();
+
+        using (host)
+        {
+            await host.StartAsync();
+            await host.Services.GetRequiredService<ICronnerClient>().ScheduleTaskAsync("block");
+            await signal.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await host.StopAsync();
+        }
+
+        (await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(5))).Job.Id.ShouldBe("block");
+        failed.ShouldBe(0);
+    }
+
     [Fact]
     public async Task Hook_Instance_Receives_Starting_And_Succeeded()
     {

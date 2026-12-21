@@ -6,6 +6,27 @@ All notable changes to the **DotnetCronner** (core) package are documented here.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-21
+
+Released with the suite at 0.3.1. Fixes how the scheduler stops; no API change in this package.
+
+### Fixed
+- **A shutdown no longer leaves the tasks it interrupted locked for a whole `LockTtl`.** Everything a run does
+  after its job returned — persist the outcome, finalize its history row, release its claim, fire the lock
+  hooks — was handed the host's stopping token, which is already cancelled while the host stops. Every one of
+  those store calls was refused, so the task stayed `Running` and claimed by the dead instance until the lease
+  lapsed: after each deploy or container restart the new instance could not run any task the old one had been
+  holding (with a ten-minute `LockTtl`, a mail outbox drained every 30 seconds stood still for ten minutes).
+  These writes now run on a token of their own that lives until shortly after `StopAsync` began
+  (5 seconds, or until the host stops waiting).
+- **A run cut short by a shutdown is *interrupted*, not *failed*.** It used to end up in the failure path: it
+  fired `OnFail` (alerting hooks went off on every deploy), spent a retry, and a one-off was marked `Failed`.
+  Such a run now fires `OnCancel`, spends no retry, keeps its occurrence due (`State = Scheduled`, `NextRunUtc`
+  unchanged) so the next instance runs it at once, and finalizes its history row as `Cancelled` with
+  `CronnerExecutionErrors.Interrupted`. A job that ignores its token and finishes anyway is recorded as it ended.
+- Tasks claimed by the poll loop but not yet started when the host stops are released instead of waiting out
+  their lease, and a run is no longer started once the host has begun stopping.
+
 ## [0.3.0] - 2026-11-22
 
 Store and API stabilization. The public surface is cut down to what applications and store authors are
