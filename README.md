@@ -672,6 +672,12 @@ every tag, suggested histogram buckets, and the store-reachability contract — 
   elsewhere), or the lease could not be confirmed before it lapsed (renewals kept throwing / hanging). The
   abandoning worker writes no task outcome (the reclaiming worker owns the schedule) but does finalize its
   own history row as `Cancelled` with `CronnerExecutionErrors.LockLost`.
+- **Shutdown.** A run cut short because the host is stopping (the job honoured its `CancellationToken`) is
+  *interrupted*, not failed: it fires `OnCancel`, spends no retry, its claim is released and its occurrence
+  stays due, so the next instance runs it at once rather than after the lease. Its history row ends as
+  `Cancelled` with `CronnerExecutionErrors.Interrupted`. The bookkeeping after a run gets a few seconds of its
+  own once `StopAsync` began; a run is not started once the host is stopping, and claims that never reached a
+  worker are released. Only a crash (no `StopAsync`) leaves a claim to lapse after `LockTtl`.
 - **A trigger while the task runs elsewhere.** `TriggerNowAsync` parks a trigger for a task running in the
   *same* process and fires it right after; for a task running on *another* instance the trigger is written to
   the store and is superseded by that run's own final write — it does not queue a second run.

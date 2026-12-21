@@ -440,6 +440,61 @@ public abstract class SchedulerScenarioTests : IAsyncLifetime
     }
 
     [ContractFact]
+    public async Task A_Run_Interrupted_By_Shutdown_Releases_Its_Lock_And_Stays_Due()
+    {
+        // A deploy stops the host while a task runs. The run must not keep its claim until the lease lapses — that
+        // stalled every task the old instance held for a whole LockTtl — must not count as a failure, and its
+        // occurrence must stay due so that the next instance runs it straight away.
+        var log = new Log();
+        void Blocking(ICronnerBuilder cronner)
+        {
+            cronner.Configure(o => o.LockTtl = TimeSpan.FromMinutes(10));
+            cronner.WithExecutionHistory(10);
+            cronner.Sched<Jobs>(
+                x => x.Block("long", x.HasParam<ICronnerJobContext>(), x.HasParam<CancellationToken>()),
+                o => o.WithId("long"));
+        }
+
+        using (var first = BuildHost(log, Blocking))
+        {
+            await first.StartAsync();
+            await first.Services.GetRequiredService<ICronnerClient>().TriggerNowAsync("long");
+            await log.Blocking.Task.WaitAsync(Timeout);
+            await first.StopAsync();
+        }
+
+        var store = Backend.CreateStore();
+        var job = (await store.GetByIdAsync("long")).ShouldNotBeNull();
+        job.LockOwner.ShouldBeNull($"{Backend.Name}: a run interrupted by shutdown kept its claim until the lease lapsed");
+        job.LockedUntilUtc.ShouldBeNull();
+        job.State.ShouldBe(CronnerTaskState.Scheduled, $"{Backend.Name}: an interrupted run is neither failed nor still running");
+        job.RetryCount.ShouldBe(0, $"{Backend.Name}: an interrupted run must not spend a retry");
+        job.NextRunUtc.ShouldNotBeNull().ShouldBeLessThanOrEqualTo(DateTimeOffset.UtcNow,
+            $"{Backend.Name}: the interrupted occurrence must stay due");
+
+        var history = await store.GetExecutionsAsync("long", 10);
+        var interrupted = history.ShouldHaveSingleItem();
+        interrupted.Status.ShouldBe(JobExecutionStatus.Cancelled);
+        interrupted.Error.ShouldBe(CronnerExecutionErrors.Interrupted);
+        interrupted.FinishedAt.ShouldNotBeNull();
+
+        if (!Backend.SupportsMultipleInstances)
+            return; // nothing outlives the in-memory store's process to pick the task up
+
+        using var second = BuildHost(log, Blocking);
+        await second.StartAsync();
+        try
+        {
+            // Taken over at once, not after the ten-minute lease.
+            await WaitUntilAsync(() => Task.FromResult(log.Count == 2), "the next instance to run the interrupted task");
+        }
+        finally
+        {
+            await second.StopAsync();
+        }
+    }
+
+    [ContractFact]
     public async Task A_Run_Abandoned_By_A_Crashed_Instance_Is_Picked_Up_Once_Its_Lease_Lapses()
     {
         // The state a crash leaves behind: the task claimed by an owner that no longer exists, and a history row

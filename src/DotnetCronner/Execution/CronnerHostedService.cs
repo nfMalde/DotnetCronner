@@ -40,6 +40,19 @@ internal sealed class CronnerHostedService : BackgroundService
     private int _inFlight;
     private int _capacityStarved;
 
+    // What a run does after its job returned — persist the outcome, close its history row, free its claim — must
+    // land even while the host is stopping. The stopping token is already cancelled by then, so every store call
+    // handed it was refused and each claim stayed in place for a whole LockTtl: after every deploy the new instance
+    // could not run any task the old one had been holding. This token lives until a short while after StopAsync
+    // began (or the host gives up waiting, whichever comes first).
+    private readonly CancellationTokenSource _finishing;
+
+    // Taken once: a token handed out before the source is disposed stays usable, the Token property does not.
+    private readonly CancellationToken _finishingToken;
+
+    /// <summary>How long runs cut short by a shutdown get to record their outcome and free their claims.</summary>
+    internal static readonly TimeSpan ShutdownFinishTimeout = TimeSpan.FromSeconds(5);
+
     /// <summary>The claim token of this scheduler instance (recorded as <see cref="CronnerJobExecution.Owner"/>).</summary>
     public string Owner => _owner;
 
@@ -71,6 +84,8 @@ internal sealed class CronnerHostedService : BackgroundService
         _diagnostics = diagnostics;
         _logger = logger;
         _jobProvider = services;
+        _finishing = new CancellationTokenSource();
+        _finishingToken = _finishing.Token;
     }
 
     /// <inheritdoc />
@@ -112,6 +127,22 @@ internal sealed class CronnerHostedService : BackgroundService
     }
 
     /// <inheritdoc />
+    public override async Task StopAsync(CancellationToken cancellationToken)
+    {
+        _finishing.CancelAfter(ShutdownFinishTimeout);
+        using var hostGaveUp = cancellationToken.Register(
+            static state => ((CancellationTokenSource)state!).Cancel(), _finishing);
+        await base.StopAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public override void Dispose()
+    {
+        _finishing.Dispose();
+        base.Dispose();
+    }
+
+    /// <inheritdoc />
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var degree = Math.Max(1, _options.MaxConcurrentTasks);
@@ -133,6 +164,14 @@ internal sealed class CronnerHostedService : BackgroundService
         {
             channel.Writer.TryComplete();
             await Task.WhenAll(workers).ConfigureAwait(false);
+
+            // Claimed by the poll loop but never picked up: the workers stop reading once the host stops. Nothing
+            // about these tasks changed except the claim, so freeing it hands them back exactly as they were.
+            while (channel.Reader.TryRead(out var unstarted))
+            {
+                Interlocked.Decrement(ref _inFlight);
+                await SafeReleaseLockAsync(unstarted.Id, _finishingToken).ConfigureAwait(false);
+            }
         }
     }
 
@@ -246,8 +285,25 @@ internal sealed class CronnerHostedService : BackgroundService
                         .ConfigureAwait(false);
 
                     Interlocked.Add(ref _inFlight, due.Count);
-                    foreach (var job in due)
-                        await writer.WriteAsync(job, stoppingToken).ConfigureAwait(false);
+                    for (var i = 0; i < due.Count; i++)
+                    {
+                        try
+                        {
+                            await writer.WriteAsync(due[i], stoppingToken).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+                        {
+                            // Stopping between the claim and the hand-off to a worker: free what never reached the
+                            // queue, or those tasks wait out their lease.
+                            for (var j = i; j < due.Count; j++)
+                            {
+                                Interlocked.Decrement(ref _inFlight);
+                                await SafeReleaseLockAsync(due[j].Id, _finishingToken).ConfigureAwait(false);
+                            }
+
+                            throw;
+                        }
+                    }
                 }
 
                 // A completed poll — claiming nothing included — is the heartbeat the health check watches:
@@ -322,7 +378,7 @@ internal sealed class CronnerHostedService : BackgroundService
         }
         finally
         {
-            await SafeStoreCloseAsync(job, stoppingToken).ConfigureAwait(false);
+            await SafeStoreCloseAsync(job, _finishingToken).ConfigureAwait(false);
         }
     }
 
@@ -344,6 +400,9 @@ internal sealed class CronnerHostedService : BackgroundService
         runState.PreviousError = job.RetryCount > 0 ? job.LastError : null;
 
         using var jobCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+
+        // Every store write and lock hook below runs on this token, not on stoppingToken (see _finishing).
+        var finishing = _finishingToken;
 
         // A non-concurrent task never runs twice at once in this process: if a claim for a task that is already
         // running here ever arrived (it cannot after capacity-aware claiming, but this is the guarantee people
@@ -371,7 +430,24 @@ internal sealed class CronnerHostedService : BackgroundService
             // and needs no keepalive.
             if (descriptor is not null && !concurrent)
             {
-                var confirmedUntil = await ConfirmClaimAsync(job, stoppingToken).ConfigureAwait(false);
+                // The host began stopping between the claim and the start: run nothing, hand the occurrence back.
+                if (stoppingToken.IsCancellationRequested)
+                {
+                    await SafeReleaseLockAsync(job.Id, finishing).ConfigureAwait(false);
+                    return;
+                }
+
+                DateTimeOffset? confirmedUntil;
+                try
+                {
+                    confirmedUntil = await ConfirmClaimAsync(job, stoppingToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+                {
+                    await SafeReleaseLockAsync(job.Id, finishing).ConfigureAwait(false);
+                    return;
+                }
+
                 if (confirmedUntil is null)
                 {
                     _logger.LogWarning(
@@ -385,7 +461,7 @@ internal sealed class CronnerHostedService : BackgroundService
             }
 
             // The claim happened in the poll loop; announce it as the worker takes the job.
-            await FireLockHookAsync(CronnerHookEvent.LockAcquire, descriptor, job, stoppingToken, runState).ConfigureAwait(false);
+            await FireLockHookAsync(CronnerHookEvent.LockAcquire, descriptor, job, finishing, runState).ConfigureAwait(false);
 
             if (descriptor is null)
             {
@@ -394,9 +470,9 @@ internal sealed class CronnerHostedService : BackgroundService
                 job.LastError = "No descriptor registered for this task.";
                 job.NextRunUtc = null;
                 ReleaseLock(job);
-                await SafeUpsertAsync(job, stoppingToken).ConfigureAwait(false);
-                await SafeReleaseLockAsync(job.Id, stoppingToken).ConfigureAwait(false);
-                await FireLockHookAsync(CronnerHookEvent.LockRelease, descriptor, job, stoppingToken, runState).ConfigureAwait(false);
+                await SafeUpsertAsync(job, finishing).ConfigureAwait(false);
+                await SafeReleaseLockAsync(job.Id, finishing).ConfigureAwait(false);
+                await FireLockHookAsync(CronnerHookEvent.LockRelease, descriptor, job, finishing, runState).ConfigureAwait(false);
                 return;
             }
 
@@ -421,9 +497,9 @@ internal sealed class CronnerHostedService : BackgroundService
                 job.NextRunUtc = _calculator.GetNextOccurrence(descriptor.CronString, DateTimeOffset.UtcNow, _options.TimeZone);
                 job.State = job.NextRunUtc is not null ? CronnerTaskState.Scheduled : CronnerTaskState.Idle;
                 ReleaseLock(job);
-                await SafeUpsertAsync(job, stoppingToken).ConfigureAwait(false);
-                await SafeReleaseLockAsync(job.Id, stoppingToken).ConfigureAwait(false);
-                await FireLockHookAsync(CronnerHookEvent.LockRelease, descriptor, job, stoppingToken, runState).ConfigureAwait(false);
+                await SafeUpsertAsync(job, finishing).ConfigureAwait(false);
+                await SafeReleaseLockAsync(job.Id, finishing).ConfigureAwait(false);
+                await FireLockHookAsync(CronnerHookEvent.LockRelease, descriptor, job, finishing, runState).ConfigureAwait(false);
                 return;
             }
 
@@ -447,15 +523,15 @@ internal sealed class CronnerHostedService : BackgroundService
                 job.NextRunUtc = _calculator.GetNextOccurrence(descriptor.CronString, DateTimeOffset.UtcNow, _options.TimeZone);
                 job.State = job.NextRunUtc is not null ? CronnerTaskState.Scheduled : CronnerTaskState.Running;
                 ReleaseLock(job);
-                await SafeUpsertAsync(job, stoppingToken).ConfigureAwait(false);
-                await SafeReleaseLockAsync(job.Id, stoppingToken).ConfigureAwait(false);
-                await FireLockHookAsync(CronnerHookEvent.LockRelease, descriptor, job, stoppingToken, runState).ConfigureAwait(false);
+                await SafeUpsertAsync(job, finishing).ConfigureAwait(false);
+                await SafeReleaseLockAsync(job.Id, finishing).ConfigureAwait(false);
+                await FireLockHookAsync(CronnerHookEvent.LockRelease, descriptor, job, finishing, runState).ConfigureAwait(false);
             }
             else
             {
                 job.State = CronnerTaskState.Running;
                 job.LastRunUtc = DateTimeOffset.UtcNow;
-                await SafeUpsertAsync(job, stoppingToken).ConfigureAwait(false);
+                await SafeUpsertAsync(job, finishing).ConfigureAwait(false);
             }
 
             // Execution history (opt-in via WithExecutionHistory): insert a Running record now and finalize it
@@ -480,13 +556,14 @@ internal sealed class CronnerHostedService : BackgroundService
                 // owner died or lost its lease without finalizing — close it before recording ours. (Concurrent
                 // mode legitimately overlaps, so it is left alone.)
                 if (!concurrent)
-                    await SafeFinalizeOrphanedExecutionsAsync(job.Id, now, stoppingToken).ConfigureAwait(false);
+                    await SafeFinalizeOrphanedExecutionsAsync(job.Id, now, finishing).ConfigureAwait(false);
 
-                await SafeRecordExecutionStartedAsync(execution, stoppingToken).ConfigureAwait(false);
+                await SafeRecordExecutionStartedAsync(execution, finishing).ConfigureAwait(false);
             }
 
             bool cancelledByClient;
             Exception? failure;
+            bool interrupted;
             HeartbeatOutcome outcome;
 
             // The execution span is opened here and becomes the ambient Activity for the whole run, so spans
@@ -497,7 +574,7 @@ internal sealed class CronnerHostedService : BackgroundService
             _diagnostics.RunStarted(runState.ExecutionId);
             try
             {
-                (cancelledByClient, failure) = await RunWithHooksAsync(descriptor, job, jobCts, runState, stoppingToken).ConfigureAwait(false);
+                (cancelledByClient, failure, interrupted) = await RunWithHooksAsync(descriptor, job, jobCts, runState, stoppingToken).ConfigureAwait(false);
             }
             finally
             {
@@ -510,18 +587,18 @@ internal sealed class CronnerHostedService : BackgroundService
 
             // Recorded before the branches below, every one of which can return early.
             _instrumentation.RunFinished(
-                job, RunOutcome(cancelledByClient, failure, lockLost), runDuration.Elapsed, failure, runActivity);
+                job, RunOutcome(cancelledByClient || interrupted, failure, lockLost), runDuration.Elapsed, failure, runActivity);
             if (lockLost)
                 _instrumentation.LockLost(job);
 
             // Finalize the history record (terminal status + finish time + error + any consumer data), then trim.
             // A lock-lost run finalizes its OWN row (keyed by its execution id) so it does not linger as Running.
             if (execution is not null)
-                await FinalizeExecutionAsync(execution, cancelledByClient, failure, lockLost, runState, stoppingToken).ConfigureAwait(false);
+                await FinalizeExecutionAsync(execution, cancelledByClient, failure, lockLost, interrupted, runState, finishing).ConfigureAwait(false);
 
             if (concurrent)
             {
-                await FinalizeConcurrentAsync(job.Id, failure, stoppingToken).ConfigureAwait(false);
+                await FinalizeConcurrentAsync(job.Id, failure, interrupted, finishing).ConfigureAwait(false);
                 return;
             }
 
@@ -532,10 +609,26 @@ internal sealed class CronnerHostedService : BackgroundService
                 _logger.LogWarning(
                     "DotnetCronner task {TaskId} lost its execution lock during the run and was abandoned; the reclaiming worker owns it now.",
                     job.Id);
-                await FireLockHookAsync(CronnerHookEvent.LockLost, descriptor, job, stoppingToken, runState).ConfigureAwait(false);
+                await FireLockHookAsync(CronnerHookEvent.LockLost, descriptor, job, finishing, runState).ConfigureAwait(false);
                 // If the claim is in fact still ours (the lease was merely unconfirmable), free it now so the task
                 // is re-run without waiting for the lease to lapse; if it was reclaimed, this is a no-op.
-                await SafeReleaseLockAsync(job.Id, stoppingToken).ConfigureAwait(false);
+                await SafeReleaseLockAsync(job.Id, finishing).ConfigureAwait(false);
+                return;
+            }
+
+            if (interrupted)
+            {
+                // Cut short by the host stopping. Not a failure — no retry is spent — and no occurrence is consumed:
+                // the task goes back exactly as it was claimed, still due, so whichever instance comes up next runs
+                // it at once instead of waiting out the lease.
+                _logger.LogInformation(
+                    "DotnetCronner task {TaskId} was interrupted by the shutdown; its occurrence stays due and runs again.",
+                    job.Id);
+                ReleaseLock(job);
+                job.State = CronnerTaskState.Scheduled;
+                await SafeUpsertAsync(job, finishing).ConfigureAwait(false);
+                await SafeReleaseLockAsync(job.Id, finishing).ConfigureAwait(false);
+                await FireLockHookAsync(CronnerHookEvent.LockRelease, descriptor, job, finishing, runState).ConfigureAwait(false);
                 return;
             }
 
@@ -545,7 +638,7 @@ internal sealed class CronnerHostedService : BackgroundService
 
             // A cancel from another instance (ICronnerClient.CancelTaskAsync elsewhere) lands in the store as
             // State = Cancelled while we run; honour it instead of re-arming the schedule over it.
-            if (!cancelledByClient && await IsCancelledInStoreAsync(job.Id, stoppingToken).ConfigureAwait(false))
+            if (!cancelledByClient && await IsCancelledInStoreAsync(job.Id, finishing).ConfigureAwait(false))
             {
                 cancelledByClient = true;
                 job.State = CronnerTaskState.Cancelled;
@@ -561,9 +654,9 @@ internal sealed class CronnerHostedService : BackgroundService
 
             // Persist the outcome first, release the lock second: the task must not be claimable while its
             // schedule still points at the occurrence we just ran.
-            await SafeUpsertAsync(job, stoppingToken).ConfigureAwait(false);
-            await SafeReleaseLockAsync(job.Id, stoppingToken).ConfigureAwait(false);
-            await FireLockHookAsync(CronnerHookEvent.LockRelease, descriptor, job, stoppingToken, runState).ConfigureAwait(false);
+            await SafeUpsertAsync(job, finishing).ConfigureAwait(false);
+            await SafeReleaseLockAsync(job.Id, finishing).ConfigureAwait(false);
+            await FireLockHookAsync(CronnerHookEvent.LockRelease, descriptor, job, finishing, runState).ConfigureAwait(false);
 
             // The run is over: stop tracking it, then honour a trigger that arrived while we were finalizing
             // (it was parked as pending because the task still counted as running).
@@ -572,7 +665,7 @@ internal sealed class CronnerHostedService : BackgroundService
             {
                 job.NextRunUtc = DateTimeOffset.UtcNow;
                 job.State = CronnerTaskState.Scheduled;
-                await SafeUpsertAsync(job, stoppingToken).ConfigureAwait(false);
+                await SafeUpsertAsync(job, finishing).ConfigureAwait(false);
             }
 
             // Built-in retention: keep only the newest N finished one-off instances of this definition.
@@ -580,7 +673,7 @@ internal sealed class CronnerHostedService : BackgroundService
                 _options.OneOffRetentionCount > 0 &&
                 job.State is CronnerTaskState.Completed or CronnerTaskState.Failed)
             {
-                await SafePruneAsync(job.DefinitionId, _options.OneOffRetentionCount, stoppingToken).ConfigureAwait(false);
+                await SafePruneAsync(job.DefinitionId, _options.OneOffRetentionCount, finishing).ConfigureAwait(false);
             }
 
             if (job.NextRunUtc is { } next && next <= DateTimeOffset.UtcNow)
@@ -641,18 +734,20 @@ internal sealed class CronnerHostedService : BackgroundService
     }
 
     private async Task FinalizeExecutionAsync(
-        CronnerJobExecution execution, bool cancelled, Exception? failure, bool lockLost, CronnerRunState runState,
-        CancellationToken stoppingToken)
+        CronnerJobExecution execution, bool cancelled, Exception? failure, bool lockLost, bool interrupted,
+        CronnerRunState runState, CancellationToken cancellationToken)
     {
         execution.FinishedAt = DateTimeOffset.UtcNow;
-        execution.Status = lockLost || cancelled ? JobExecutionStatus.Cancelled
+        execution.Status = lockLost || cancelled || interrupted ? JobExecutionStatus.Cancelled
             : failure is not null ? JobExecutionStatus.Failed : JobExecutionStatus.Succeeded;
-        execution.Error = lockLost ? CronnerExecutionErrors.LockLost : failure?.Message;
+        execution.Error = lockLost ? CronnerExecutionErrors.LockLost
+            : interrupted ? CronnerExecutionErrors.Interrupted
+            : failure?.Message;
 #pragma warning disable CS0618 // Data is obsolete; still written while the slot is phased out.
         execution.Data = SerializeExecutionData(runState.ExecutionData);
 #pragma warning restore CS0618
-        await SafeRecordExecutionFinishedAsync(execution, stoppingToken).ConfigureAwait(false);
-        await SafePruneExecutionsAsync(execution.JobId, _options.ExecutionHistoryRetentionCount, stoppingToken).ConfigureAwait(false);
+        await SafeRecordExecutionFinishedAsync(execution, cancellationToken).ConfigureAwait(false);
+        await SafePruneExecutionsAsync(execution.JobId, _options.ExecutionHistoryRetentionCount, cancellationToken).ConfigureAwait(false);
     }
 
     private Task FireLockHookAsync(
@@ -660,12 +755,13 @@ internal sealed class CronnerHostedService : BackgroundService
         CancellationToken cancellationToken, CronnerRunState? runState = null) =>
         _hooks.DispatchAsync(hookEvent, _jobProvider, descriptor, job, TimeSpan.Zero, null, cancellationToken, runState: runState);
 
-    private async Task<(bool Cancelled, Exception? Failure)> RunWithHooksAsync(
+    private async Task<(bool Cancelled, Exception? Failure, bool Interrupted)> RunWithHooksAsync(
         CronnerJobDescriptor descriptor, CronnerJob job, CancellationTokenSource jobCts, CronnerRunState runState,
         CancellationToken stoppingToken)
     {
         var stopwatch = Stopwatch.StartNew();
         var cancelled = false;
+        var interrupted = false;
         Exception? failure = null;
 
         // The terminal lifecycle hooks (Start/Success/Fail/Cancel) run in the SAME scope as the task, so a
@@ -704,6 +800,12 @@ internal sealed class CronnerHostedService : BackgroundService
             {
                 cancelled = true;
             }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                // The host is stopping and the job honoured its token. That is an interruption, not a failure: it
+                // must neither spend a retry nor mark a one-off Failed (see the interrupted branch of the caller).
+                interrupted = true;
+            }
             catch (Exception ex)
             {
                 failure = ex;
@@ -714,7 +816,7 @@ internal sealed class CronnerHostedService : BackgroundService
             if (progress is not null)
                 await progress.DrainAsync().ConfigureAwait(false);
 
-            var terminal = cancelled
+            var terminal = cancelled || interrupted
                 ? CronnerHookEvent.Cancel
                 : failure is not null ? CronnerHookEvent.Fail : CronnerHookEvent.Success;
             // On failure, tell the Fail hook whether a retry is still coming (so it can hold off on alerting)
@@ -723,11 +825,11 @@ internal sealed class CronnerHostedService : BackgroundService
             var retryPolicy = ResolveRetryPolicy(descriptor);
             runState.WillRetry = terminal == CronnerHookEvent.Fail && retryPolicy.AllowsRetry(runState.Attempt);
             runState.RetryDelay = runState.WillRetry ? retryPolicy.GetDelay(runState.Attempt) : null;
-            await DispatchLifecycleAsync(terminal, sp, descriptor, job, stopwatch.Elapsed, failure, runState, stoppingToken)
+            await DispatchLifecycleAsync(terminal, sp, descriptor, job, stopwatch.Elapsed, failure, runState, _finishingToken)
                 .ConfigureAwait(false);
         }
 
-        return (cancelled, failure);
+        return (cancelled, failure, interrupted);
     }
 
     // Terminal lifecycle hooks (Start/Success/Fail/Cancel) are routed per hook: each uses its own scope
@@ -909,15 +1011,38 @@ internal sealed class CronnerHostedService : BackgroundService
     private static TimeSpan Max(TimeSpan a, TimeSpan b) => a >= b ? a : b;
     private static TimeSpan Clamp(TimeSpan value, TimeSpan min, TimeSpan max) => value < min ? min : value > max ? max : value;
 
-    private async Task FinalizeConcurrentAsync(string id, Exception? failure, CancellationToken cancellationToken)
+    private async Task FinalizeConcurrentAsync(string id, Exception? failure, bool interrupted, CancellationToken cancellationToken)
     {
         // The schedule already moved on; only record the outcome without clobbering it.
-        var latest = await _stores.UseAsync(store => store.GetByIdAsync(id, cancellationToken)).ConfigureAwait(false);
+        CronnerJob? latest;
+        try
+        {
+            latest = await _stores.UseAsync(store => store.GetByIdAsync(id, cancellationToken)).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to persist the outcome of DotnetCronner task {TaskId}.", id);
+            return;
+        }
+
         if (latest is null)
             return;
 
-        latest.RunCount++;
         latest.LastRunUtc = DateTimeOffset.UtcNow;
+        if (interrupted)
+        {
+            // Not a run that finished: a one-off whose only occurrence was cut short goes back to due.
+            if (latest.NextRunUtc is null && latest.State == CronnerTaskState.Running)
+            {
+                latest.NextRunUtc = DateTimeOffset.UtcNow;
+                latest.State = CronnerTaskState.Scheduled;
+            }
+
+            await SafeUpsertAsync(latest, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        latest.RunCount++;
         latest.LastError = failure?.Message;
         if (latest.NextRunUtc is null && latest.State == CronnerTaskState.Running)
             latest.State = failure is not null ? CronnerTaskState.Failed : CronnerTaskState.Completed;

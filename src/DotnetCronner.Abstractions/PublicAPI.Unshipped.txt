@@ -1,1 +1,2 @@
 #nullable enable
+const DotnetCronner.CronnerExecutionErrors.Interrupted = "Interrupted: the scheduler was shutting down; the occurrence stays due and runs again." -> string!
