@@ -6,6 +6,12 @@ format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-21
+
+Released with the suite at 0.3.1 (depends on `DotnetCronner >= 0.3.1`). No change in this package and
+**no migration needed** — the shutdown fix of this release is in the scheduler; see the `DotnetCronner`
+changelog.
+
 ## [0.3.0] - 2026-11-22
 
 Released with the suite at 0.3.0. **Requires `DotnetCronner >= 0.3.0`.** **No migration needed** — the

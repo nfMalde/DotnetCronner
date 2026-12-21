@@ -6,6 +6,12 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this proje
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-21
+
+Released with the suite at 0.3.1 (depends on `DotnetCronner >= 0.3.1`). No change in this package — the
+meter and activity source names it subscribes to are unchanged. A run interrupted by a shutdown now reports
+the `cancelled` outcome instead of `failed`.
+
 ## [0.3.0] - 2026-11-22
 
 Released with the suite at 0.3.0 (depends on `DotnetCronner >= 0.3.0`). No behavior change — the meter and

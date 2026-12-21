@@ -6,6 +6,10 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this proje
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-21
+
+Released with the suite at 0.3.1.
+
 ### Added
 - `CronnerExecutionErrors.Interrupted` — the error of a history row whose run was cut short because the host
   was shutting down (status `Cancelled`; the occurrence stays due and runs again).

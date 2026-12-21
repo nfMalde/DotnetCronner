@@ -6,6 +6,10 @@ All notable changes to the **DotnetCronner** (core) package are documented here.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-21
+
+Released with the suite at 0.3.1. Fixes how the scheduler stops; no API change in this package.
+
 ### Fixed
 - **A shutdown no longer leaves the tasks it interrupted locked for a whole `LockTtl`.** Everything a run does
   after its job returned — persist the outcome, finalize its history row, release its claim, fire the lock

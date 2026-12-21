@@ -6,6 +6,11 @@ on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adh
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-21
+
+Released with the suite at 0.3.1 (depends on `DotnetCronner >= 0.3.1` and
+`DotnetCronner.Abstractions >= 0.3.1`). No change in this package.
+
 ## [0.3.0] - 2026-11-22
 
 Released with the suite at 0.3.0 (depends on `DotnetCronner >= 0.3.0` and
